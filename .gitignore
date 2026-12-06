@@ -1,0 +1,3 @@
+.env
+smsc-mcp/state/
+__pycache__/
