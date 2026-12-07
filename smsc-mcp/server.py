@@ -16,15 +16,19 @@
 Транспорт: построчный JSON-RPC по stdio (+ http_server.py поверх тех же функций).
 """
 
+import fcntl
+from functools import wraps
 import hashlib
 import hmac
 import json
 import os
 import secrets
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import code_formats  # noqa: E402
 import smsc  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,6 +36,9 @@ STATE_DIR = os.environ.get("SMSC_MCP_STATE_DIR",
                            os.path.join(HERE, "state"))
 CODE_TTL = int(os.environ.get("SMSC_CODE_TTL", "300"))
 CODE_LEN = int(os.environ.get("SMSC_CODE_LEN", "4"))
+CODE_FORMAT = os.environ.get("SMSC_CODE_FORMAT", "digits").strip().lower()
+if CODE_FORMAT not in {"digits", "words"}:
+    raise SystemExit("SMSC_CODE_FORMAT must be digits or words")
 MAX_ATTEMPTS = int(os.environ.get("SMSC_MAX_ATTEMPTS", "3"))
 
 TOOLS = [
@@ -65,11 +72,32 @@ def load_store():
 
 
 def save_store(store):
-    os.makedirs(STATE_DIR, exist_ok=True)
-    tmp = store_path() + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(store, fh, ensure_ascii=False)
-    os.replace(tmp, store_path())
+    fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=".codes-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(store, fh, ensure_ascii=False)
+        os.replace(tmp, store_path())
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def serialized(call):
+    """One read-modify-write at a time across HTTP threads and stdio processes."""
+    @wraps(call)
+    def run(*args, **kwargs):
+        os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+        fd = os.open(os.path.join(STATE_DIR, "codes.lock"), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            return call(*args, **kwargs)
+        finally:
+            os.close(fd)
+    return run
+
+
+def digest_code(salt, code):
+    return hashlib.sha256((salt + code).encode()).hexdigest()
 
 
 def norm_phone(to):
@@ -87,28 +115,34 @@ def mask_phone(phone):
     return phone[:2] + "•••" + phone[-4:] if len(phone) >= 6 else "•••"
 
 
+@serialized
 def call_sms_send_code(call_id, to):
     if not call_id:
         return {"ok": False, "error": "need call_id"}
     phone = norm_phone(to)
     if not phone:
         return {"ok": False, "error": "bad phone, need +7XXXXXXXXXX"}
-    digits = "".join(str(secrets.randbelow(10)) for _ in range(max(4, min(CODE_LEN, 8))))
-    salt = secrets.token_hex(16)
-    digest = hashlib.sha256((salt + digits).encode()).hexdigest()
     store = load_store()
-    store[call_id] = {"to": phone, "salt": salt, "digest": digest,
-                      "expires_at": int(time.time()) + CODE_TTL,
-                      "attempts_left": MAX_ATTEMPTS, "verified": False}
+    previous = store.get(call_id)
+    code = code_formats.generate(CODE_FORMAT, CODE_LEN)
+    while previous and hmac.compare_digest(digest_code(previous["salt"], code), previous["digest"]):
+        code = code_formats.generate(CODE_FORMAT, CODE_LEN)
+    salt = secrets.token_hex(16)
     try:
-        smsc.send(phone, f"Код: {digits}")
-    except smsc.SmscError as exc:
-        return {"ok": False, "error": str(exc)[:200]}
+        smsc.send(phone, f"Код: {code}")
+    except smsc.SmscError:
+        # Never pass provider error text back to the caller: it may echo SMS content.
+        return {"ok": False, "error": "smsc_delivery_not_confirmed"}
+    now = int(time.time())
+    store = {key: entry for key, entry in store.items() if entry.get("expires_at", 0) > now}
+    store[call_id] = {"format": CODE_FORMAT, "salt": salt, "digest": digest_code(salt, code),
+                      "expires_at": now + CODE_TTL, "attempts_left": MAX_ATTEMPTS}
     save_store(store)
     return {"ok": True, "accepted": True, "call_id": call_id,
             "to": mask_phone(phone), "expires_in": CODE_TTL}
 
 
+@serialized
 def call_sms_verify_code(call_id, code):
     if not call_id or not code:
         return {"ok": False, "error": "need call_id and code"}
@@ -118,7 +152,7 @@ def call_sms_verify_code(call_id, code):
         return {"ok": True, "verified": False, "error": "no_code_for_call"}
     if entry.get("verified"):
         return {"ok": False, "error": "already_verified"}
-    if int(time.time()) > int(entry.get("expires_at", 0)):
+    if int(time.time()) >= int(entry.get("expires_at", 0)):
         store.pop(call_id, None)
         save_store(store)
         return {"ok": True, "verified": False, "error": "expired"}
@@ -126,10 +160,8 @@ def call_sms_verify_code(call_id, code):
         store.pop(call_id, None)
         save_store(store)
         return {"ok": True, "verified": False, "error": "locked"}
-    guess = "".join(c for c in code if c.isdigit())
-    expect = hmac.compare_digest(
-        hashlib.sha256((entry["salt"] + guess).encode()).hexdigest(),
-        entry["digest"])
+    guess = code_formats.normalize(code, entry.get("format", "digits"))
+    expect = bool(guess) and hmac.compare_digest(digest_code(entry["salt"], guess), entry["digest"])
     if expect:
         store.pop(call_id, None)
         save_store(store)
